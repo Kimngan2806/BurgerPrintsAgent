@@ -75,6 +75,7 @@ class OrderResponse(BaseModel):
 class ChatRequest(BaseModel):
     message: str = Field(min_length=1, max_length=10000)
     session_id: str = Field(min_length=1, max_length=100)
+    compact_stream: bool = False
 
 class ChatResponse(BaseModel):
     response: str

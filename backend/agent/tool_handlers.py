@@ -163,7 +163,7 @@ async def search_products(args: dict) -> dict:
                     and (not catalog_market or v['sku_code'].upper().startswith(catalog_market))]
         if max_price is not None:
             variants = [v for v in variants if v.get('price') is not None and _price_at_most(v['price'], max_price)]
-        if (color or size or max_price is not None or catalog_market) and not variants:
+        if (color or size or max_price is not None or catalog_market or choice_limit == 1) and not variants:
             continue
         if prefer_budget:
             known_prices = [(price, v) for v in variants if (price := _catalog_price(v.get('price'))) is not None and price > 0]

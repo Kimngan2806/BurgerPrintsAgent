@@ -50,7 +50,13 @@ export async function api<T>(path: string, method = 'GET', body?: unknown, signa
   return data as T;
 }
 
-export async function readChatStream(response: Response, onAnswer: (answer: string) => void) {
+type SavedTurn<M> = {
+  type: 'turn_saved'; id: string; title: string; draft_id?: string | null;
+  previous_id: string | null; message_count: number; messages: [M, M];
+  draft_changed: boolean; check_orders: boolean;
+};
+
+export async function readChatStream<M>(response: Response, onAnswer: (answer: string) => void) {
   if (mediaType(response) !== 'text/event-stream' || !response.body) {
     throw new ApiError(invalidResponse);
   }
@@ -58,6 +64,7 @@ export async function readChatStream(response: Response, onAnswer: (answer: stri
   const decoder = new TextDecoder();
   let buffer = '';
   let answer = '';
+  let saved: SavedTurn<M> | undefined;
   try {
     while (true) {
       const chunk = await reader.read();
@@ -69,11 +76,16 @@ export async function readChatStream(response: Response, onAnswer: (answer: stri
         const value = event.split(/\r?\n/).filter(line => line.startsWith('data:'))
           .map(line => line.slice(5).trimStart()).join('\n');
         if (!value) continue;
-        if (value === '[DONE]') return;
-        const data = JSON.parse(value) as {type?: unknown; text?: unknown; error?: unknown} | null;
+        if (value === '[DONE]') return saved;
+        const data = JSON.parse(value);
         if (!data || data.type === 'tool_result') continue;
+        if (data.type === 'turn_saved' && Array.isArray(data.messages) && data.messages.length === 2) {
+          saved = data;
+          continue;
+        }
         if (typeof data.text === 'string') answer += data.text;
         else if (typeof data.error === 'string') answer += `\n\n${data.error}`;
+        else continue;
         onAnswer(answer);
       }
     }
@@ -83,6 +95,7 @@ export async function readChatStream(response: Response, onAnswer: (answer: stri
     void reader.cancel().catch(() => {});
     reader.releaseLock();
   }
+  if (saved) return saved;
   throw new ApiError(interruptedStream);
 }
 

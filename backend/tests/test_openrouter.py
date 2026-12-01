@@ -55,7 +55,7 @@ def test_openai_compatible_provider_uses_catalog_result_to_finish_chat(monkeypat
     monkeypatch.setattr(gemini_agent, "execute_tool", catalog)
 
     async def chat():
-        return [event["data"] async for event in gemini_agent.process_chat(f"{provider_name}-{model}-test", "Tìm áo thun")]
+        return [event["data"] async for event in gemini_agent.process_chat(f"{provider_name}-{model}-test", "Tìm áo thun phù hợp để in logo cho nhóm đi biển")]
 
     events = asyncio.run(chat())
     assert events[-1] == "[DONE]"

@@ -61,8 +61,12 @@ def record_chat_reply(owner, session_id, reply, events, *, review_changed, chat_
                 reply['products'] = products
                 body['products'] = products
     body['messages'].append(reply)
-    workspace.update(owner, session_id, 'conversation', conversation['version'], body)
-    workspace.event(owner, 'chat_error' if reply['interrupted'] else 'chat_completed', session_id)
+    saved = workspace.update(owner, session_id, 'conversation', conversation['version'], body)
+    try:
+        workspace.event(owner, 'chat_error' if reply['interrupted'] else 'chat_completed', session_id)
+    except Exception:
+        logger.warning("Could not record chat metrics for a saved reply.")
+    return saved
 
 
 def release_chat(session_id, lease):
@@ -75,11 +79,14 @@ async def stream(owner, request, lease):
     content, failed = '', False
     review_changed, chat_review = False, None
     recorded = False
+    saved = None
+    draft_changed = False
+    confirm_requested = is_command(request.message, CONFIRM_COMMAND)
     try:
         conversation = await run_in_threadpool(record_chat_message, owner, request)
         recorded = True
         async with asyncio.timeout(180):
-            if is_command(request.message, CONFIRM_COMMAND):
+            if confirm_requested:
                 content = await confirm_chat_order(owner, conversation)
                 yield {'data': json.dumps({'text': content})}
             elif is_command(request.message, REVIEW_COMMAND):
@@ -92,7 +99,7 @@ async def stream(owner, request, lease):
             else:
                 agent = await run_in_threadpool(import_module, 'agent.gemini_agent')
                 order_reply = None
-                async for event in agent.process_chat(request.session_id, request.message):
+                async for event in agent.process_chat(request.session_id, request.message, conversation):
                     if event.get('data') == '[DONE]':
                         continue
                     data = json.loads(event['data'])
@@ -109,8 +116,9 @@ async def stream(owner, request, lease):
                         content += '\n\nLỗi: ' + data['error']
                         failed = True
                     yield event
-                if any(event['tool'] == 'update_draft' and event['result'].get('updated')
-                       for event in tool_events.get()):
+                draft_changed = any(event['tool'] == 'update_draft' and event['result'].get('updated')
+                                    for event in tool_events.get())
+                if draft_changed:
                     conversation = await run_in_threadpool(workspace.get, owner, request.session_id, 'conversation')
                     chat_review, preview = await preview_chat_order(owner, conversation)
                     review_changed = True
@@ -118,8 +126,9 @@ async def stream(owner, request, lease):
                         preview = '\n\n' + preview if content else preview
                         content += preview
                         yield {'data': json.dumps({'text': preview})}
-        for event in tool_events.get():
-            yield {'data': json.dumps(event, ensure_ascii=False, default=str)}
+        if not request.compact_stream:
+            for event in tool_events.get():
+                yield {'data': json.dumps(event, ensure_ascii=False, default=str)}
     except (asyncio.CancelledError, GeneratorExit):
         failed = True
         raise
@@ -145,15 +154,23 @@ async def stream(owner, request, lease):
                         reply = {'id': secrets.token_hex(8), 'role': 'agent',
                                  'content': content or 'Đã dừng trả lời. Đơn hàng không bị hủy.',
                                  'interrupted': failed}
-                        await run_in_threadpool(record_chat_reply, owner, request.session_id, reply,
-                                                tool_events.get(), review_changed=review_changed,
-                                                chat_review=chat_review)
+                        saved = await run_in_threadpool(record_chat_reply, owner, request.session_id, reply,
+                                                        tool_events.get(), review_changed=review_changed,
+                                                        chat_review=chat_review)
                 finally:
                     await run_in_threadpool(release_chat, request.session_id, lease)
         finally:
             owner_context.reset(tokens[0])
             conversation_context.reset(tokens[1])
             tool_events.reset(tokens[2])
+    if request.compact_stream and saved is not None:
+        messages = saved['messages']
+        yield {'data': json.dumps({
+            'type': 'turn_saved', 'id': saved['id'], 'title': saved['title'], 'draft_id': saved.get('draft_id'),
+            'previous_id': messages[-3]['id'] if len(messages) > 2 and 'id' in messages[-3] else None,
+            'message_count': len(messages), 'messages': messages[-2:],
+            'draft_changed': draft_changed, 'check_orders': confirm_requested,
+        }, ensure_ascii=False, default=str)}
     yield {'data': '[DONE]'}
 
 

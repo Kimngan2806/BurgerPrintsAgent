@@ -10,7 +10,7 @@ from agent.domain_knowledge import build_domain_context
 from agent.language import language_instruction, localize_terms, matches_reply_language, reply_language
 from agent.pricing import price_candidates, pricing_answer, pricing_request
 from agent.recommendation import (
-    beginner_hoodie_question, gross_margin_definition, hoodie_recommendation,
+    beginner_hoodie_question, catalog_request, gross_margin_definition, hoodie_recommendation, simple_catalog_answer,
     is_premium_followup, is_us_market_followup, premium_hoodie_comparison,
     white_tshirt_question, white_tshirt_recommendation,
 )
@@ -117,7 +117,7 @@ async def execute_tool(func_name: str, args: dict, user_message: str = "", sessi
     logger.info("Executing tool: %s", func_name)
     return await tool_executor.execute(func_name, args, user_message=user_message, session_id=session_id)
 
-async def process_chat(session_id: str, message: str):
+async def process_chat(session_id: str, message: str, conversation: dict | None = None):
     """
     Xử lý message của user, support Function Calling vòng lặp (CoT implicit)
     và Streaming SSE kết quả cuối cùng.
@@ -132,7 +132,8 @@ async def process_chat(session_id: str, message: str):
     remembered = []
     current_draft = None
     if owner:
-        conversation = await run_in_threadpool(workspace.get, owner, session_id, 'conversation')
+        if conversation is None:
+            conversation = await run_in_threadpool(workspace.get, owner, session_id, 'conversation')
         previous = conversation.get('messages', [])[:-1][-16:]
         prior_messages = [item['content'] for item in previous if item['role'] == 'user']
         remembered = conversation.get('products') or []
@@ -142,7 +143,7 @@ async def process_chat(session_id: str, message: str):
                             'recommended_sku': p.get('recommended_sku') or variants[0]['sku_code']}
                            for p in list(recent_products.values())[-8:] if (variants := p.get('variants'))]
         context = {'recent_messages': [
-            {k: item[k] for k in ('role', 'content')} for item in previous
+            {k: item[k] for k in ('role', 'content')} for item in previous if not item.get('interrupted')
         ], 'criteria': conversation.get('criteria', {}), 'previously_recommended_products': product_context}
         if conversation.get('draft_id'):
             current_draft = await run_in_threadpool(workspace.get, owner, conversation['draft_id'], 'draft')
@@ -196,6 +197,11 @@ async def process_chat(session_id: str, message: str):
             yield {'data': json.dumps({'text': premium_hoodie_comparison(result, language)})}
             yield {'data': '[DONE]'}
             return
+    if criteria := catalog_request(message, prior_messages):
+        result = await execute_tool('search_products', criteria, user_message=message, session_id=session_id)
+        yield {'data': json.dumps({'text': simple_catalog_answer(result, language)})}
+        yield {'data': '[DONE]'}
+        return
     provider = settings.PRIMARY_MODEL_PROVIDER.lower()
     if provider == "openrouter":
         session_type = OpenRouterChatSession
@@ -210,6 +216,21 @@ async def process_chat(session_id: str, message: str):
     async for event in process_chat_provider(session_id, message, sess_data, session_type, language, model_context,
                                              provider=provider, known_names={p.get('name') for p in remembered}):
         yield event
+
+
+def model_tool_result(name, result):
+    if name != 'search_products' or not result.get('results'):
+        return result
+    products = []
+    for product in result['results']:
+        variants = product.get('variants') or []
+        # Filtered catalog results put the recommended SKU first. Preserve the
+        # full list on the saved card while giving the model a few exact examples.
+        sample = [{k: v[k] for k in ('sku_code', 'color', 'size', 'price', 'provider_name') if v.get(k) is not None}
+                  for v in variants[:5]]
+        products.append({**{k: v for k, v in product.items() if k not in ('variants', 'image_url')},
+                         'variants': sample, 'variant_count': product.get('variant_count', len(variants))})
+    return {**result, 'results': products, 'variant_note': 'Variants shown are examples. Use a filtered lookup for other colors or sizes.'}
 
 
 async def process_chat_provider(session_id: str, message: str, sess_data: dict, session_type, language, model_context,
@@ -246,7 +267,8 @@ async def process_chat_provider(session_id: str, message: str, sess_data: dict, 
             results = await asyncio.gather(*(run_call(call) for call in calls))
             turn_results.extend((call['name'], result) for call, result in zip(calls, results))
             response = await asyncio.wait_for(
-                chat.send_tool_results(calls, results, allow_tools=tool_round < MAX_TOOL_ROUNDS - 1),
+                chat.send_tool_results(calls, [model_tool_result(c['name'], r) for c, r in zip(calls, results)],
+                                       allow_tools=tool_round < MAX_TOOL_ROUNDS - 1),
                 timeout=MODEL_CALL_TIMEOUT,
             )
 

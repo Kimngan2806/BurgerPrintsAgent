@@ -48,6 +48,71 @@ def is_us_market_followup(message: str) -> bool:
     ))
 
 
+_CATALOG_TYPES = {'ao thun': 't-shirt', 'ao phong': 't-shirt', 't shirt': 't-shirt', 't shirts': 't-shirt',
+                  'hoodie': 'hoodie', 'hoodies': 'hoodie', 'ao hoodie': 'hoodie',
+                  'coc': 'mug', 'ly': 'mug', 'mug': 'mug', 'mugs': 'mug'}
+_CATALOG_COLORS = {'trang': 'White', 'den': 'Black', 'do': 'Red', 'hong': 'Pink', 'vang': 'Yellow',
+                   'xanh duong': 'Blue', 'xanh la': 'Green', 'xanh la cay': 'Green', 'xanh navy': 'Navy',
+                   **{color.lower(): color for color in ('White', 'Black', 'Red', 'Pink', 'Yellow', 'Blue', 'Green', 'Navy')}}
+_KIND = '|'.join(_CATALOG_TYPES)
+_COLOR = '|'.join(_CATALOG_COLORS)
+
+
+def catalog_request(message: str, previous=()) -> dict | None:
+    """Only bypass the model when every word of a simple catalog request is understood."""
+    plain = _plain_words(message)
+    match = re.fullmatch(
+        rf'(?:(?:tim|cho xem|goi y|co) )?(?:mau )?(?P<kind>{_KIND})'
+        rf'(?: (?:mau )?(?P<color>{_COLOR}))?(?: nao)?(?: dep(?: dep)?)?(?P<budget> gia re)?(?: khong)?', plain)
+    if not match:
+        match = re.fullmatch(
+            rf'(?:(?:show me|find|any|recommend) )?(?P<budget>cheap |affordable )?'
+            rf'(?:(?P<color>{_COLOR}) )?(?P<kind>{_KIND})', plain)
+    if match:
+        category = _CATALOG_TYPES[match['kind']]
+        criteria = {'category': category, 'single_recommendation': True}
+        if category in ('t-shirt', 'hoodie'):
+            criteria['adult_only'] = True
+        if match['color']:
+            criteria['color'] = _CATALOG_COLORS[match['color']]
+        if match['budget']:
+            criteria['prefer_budget'] = True
+        return criteria
+    if previous and (followup := re.fullmatch(
+        rf'(?:con |doi sang |what about |how about )?(?:mau )?({_COLOR})(?: thi sao| thi sao nhi)?', plain
+    )):
+        criteria = catalog_request(previous[-1], previous[:-1])
+        if criteria:
+            return {**criteria, 'color': _CATALOG_COLORS[followup[1]]}
+    return None
+
+
+def simple_catalog_answer(result: dict, language: str) -> str:
+    product = next((item for item in result.get('results', []) if item.get('variants')), None)
+    vi = language == 'vi'
+    if not product:
+        if result.get('code'):
+            return ('Mình chưa đọc được danh mục lúc này. Bạn thử lại sau một lát nhé.' if vi
+                    else 'The catalog is temporarily unavailable. Please try again shortly.')
+        return ('Mình chưa thấy mẫu khớp trong danh mục vừa tra. Bạn muốn thử màu hoặc loại sản phẩm nào khác?'
+                if vi else 'I couldn’t find a matching variant. Would you like to try another color or product type?')
+    variant = product['variants'][0]
+    code = variant['sku_code']
+    name = product['name']
+    price = variant.get('price')
+    if vi:
+        reason = (f'Giá gốc của mã `{code}` là **{price} USD**.' if price is not None
+                  else f'Danh mục có mã `{code}`, giá gốc chưa được ghi.')
+        return _advice_sections(language, f'Mình gợi ý **{name}**.', reason,
+                                'Phí giao phụ thuộc vào nơi nhận. Bạn có thể kiểm tra biến thể trong thẻ sản phẩm.',
+                                'Bạn định giao đến thị trường nào?')
+    reason = (f'The base price for `{code}` is **{price} USD**.' if price is not None
+              else f'The catalog lists `{code}` without a base price.')
+    return _advice_sections(language, f'I’d suggest **{name}**.', reason,
+                            'Shipping depends on the destination. You can check the variant in the product card.',
+                            'Which market will you ship to?')
+
+
 def _sample_price(product, language):
     sku = product['variants'][0]
     price = f"{Decimal(str(sku['price'])):.2f}"

@@ -191,20 +191,22 @@ class Workspace:
         return self.decode(row)
 
     def update(self, owner, ident, kind, version, body):
+        encoded = json.dumps(body, ensure_ascii=False)
         with self.connect(lock=f'{kind}:{ident}') as db:
             # Submitted/uncertain drafts are frozen until reconciled.
             if kind == 'draft' and db.execute(
                 "SELECT 1 FROM submissions WHERE draft=? AND state IN ('sending','verifying','created')", (ident,)
             ).fetchone():
                 raise HTTPException(409, 'Đơn đang gửi/đang xác minh hoặc đã tạo. Không thể sửa; hãy kiểm tra đơn hàng.')
+            updated_at = time.time()
             result = db.execute('UPDATE documents SET version=version+1, body=?, updated=? '
                                 'WHERE id=? AND owner=? AND kind=? AND version=?',
-                                (json.dumps(body, ensure_ascii=False), time.time(), ident, owner, kind, version))
+                                (encoded, updated_at, ident, owner, kind, version))
             if result.rowcount != 1:
                 raise HTTPException(409, 'Dữ liệu đã thay đổi ở tab khác. Tải lại trước khi sửa.')
             db.execute('INSERT INTO revisions VALUES(?,?,?,?)',
-                       (ident, version + 1, json.dumps(body, ensure_ascii=False), time.time()))
-        return self.get(owner, ident, kind)
+                       (ident, version + 1, encoded, updated_at))
+        return dict(id=ident, version=version + 1, updated_at=updated_at, **body)
 
     def event(self, owner, name, entity=''):
         with self.connect() as db:

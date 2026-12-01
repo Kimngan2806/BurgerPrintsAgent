@@ -257,18 +257,31 @@ export default function WorkspacePage() {
       if (controller.signal.aborted) {setInput(text); return;}
       setMessages(prev => [...prev, {id: userId, role: 'user', content: text}, {id: agentId, role: 'agent', content: ''}]);
       sent = true;
-      const response = await requestApi('/chat/stream', 'POST', {session_id: active.id, message: text}, controller.signal);
+      const response = await requestApi('/chat/stream', 'POST', {session_id: active.id, message: text, compact_stream: true}, controller.signal);
       accepted = true;
-      await readChatStream(response, answer => {
+      const saved = await readChatStream<Message>(response, answer => {
         setMessages(prev => prev.map(m => m.id === agentId ? {...m, content: answer} : m));
       });
       completed = true;
-      const updated = await api<Conversation>(`/conversations/${active.id}`);
+      const previous = active.messages;
+      const canAppend = saved?.id === active.id && previous.length + 2 === saved.message_count
+        && (previous[previous.length - 1]?.id ?? null) === saved.previous_id;
+      const updated = saved && canAppend
+        ? {id: saved.id, title: saved.title, draft_id: saved.draft_id ?? undefined, messages: [...previous, ...saved.messages]}
+        : await api<Conversation>(`/conversations/${active.id}`);
       setConversation(updated); setMessages(updated.messages);
-      if (updated.draft_id) {
-        const next = await api<Draft>(`/drafts/${updated.draft_id}`); draftRef.current = next; setDraft(next); setDirty(false); setReview(null); setPanel(true);
+      setConversations(list => [updated, ...list.filter(item => item.id !== updated.id)]);
+      try {
+        if (updated.draft_id && (!saved || saved.draft_changed || draftRef.current?.id !== updated.draft_id)) {
+          const next = await api<Draft>(`/drafts/${updated.draft_id}`);
+          draftRef.current = next; setDraft(next); setDirty(false); setReview(null); setPanel(true);
+          setDrafts(list => [next, ...list.filter(item => item.id !== next.id)]);
+          setAssets(await api<DesignAsset[]>('/work/asset'));
+        }
+        if (!saved || saved.check_orders) setOrders(await api<Order[]>('/orders'));
+      } catch {
+        setNotice('Câu trả lời đã lưu. Mở lại mục đơn để tải dữ liệu mới nhất.');
       }
-      await refreshLists();
     } catch (e) {
       const message = e instanceof Error ? e.message : 'Chưa hoàn tất được yêu cầu.';
       const status = e instanceof ApiError ? e.status : undefined;

@@ -247,7 +247,7 @@ def test_checkout_chat_displays_validation_and_preview_after_saved_draft(env, mo
     conversation = client.post('/api/conversations').json()
     url = f"/api/conversations/{conversation['id']}/draft"
 
-    async def save_update(session_id, message):
+    async def save_update(session_id, message, conversation):
         from core.chat_context import tool_events
         current = store.get(owner, draft['id'], 'draft')
         body = {k: v for k, v in current.items() if k not in {'id', 'updated_at', 'version'}}
@@ -452,7 +452,7 @@ def test_chat_persists_messages_and_structured_criteria(env, monkeypatch):
     conversation = client.post('/api/conversations').json()
     from core.chat_context import tool_events, owner_context
 
-    async def fake_chat(session_id, message):
+    async def fake_chat(session_id, message, conversation):
         assert owner_context.get()
         if message == 'Tìm áo màu đen':
             tool_events.get().append({'type': 'tool_result', 'tool': 'search_products',
