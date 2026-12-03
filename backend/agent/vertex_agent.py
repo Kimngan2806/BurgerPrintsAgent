@@ -1,7 +1,8 @@
-import json
+import asyncio
 import logging
 from typing import Any, Dict, List
 
+import httpx
 from google import genai
 from google.genai import errors, types
 
@@ -10,6 +11,8 @@ from agent.prompts import SYSTEM_PROMPT
 from core.config import settings
 
 logger = logging.getLogger(__name__)
+GEMINI_REQUEST_TIMEOUT = 11
+GEMINI_MODEL_UNAVAILABLE = {404, 408, 500, 502, 503, 504}
 
 
 def _google_tools() -> List[types.Tool]:
@@ -78,7 +81,10 @@ class GoogleChatSession:
         )
 
         if not response.candidates or not response.candidates[0].content:
-            raise RuntimeError("Gemini không trả về nội dung. Vui lòng thử lại.")
+            if response.prompt_feedback and response.prompt_feedback.block_reason:
+                raise RuntimeError("Gemini blocked the request.")
+            # Let the agent recover instead of adding an empty model turn.
+            return {"text": "", "tool_calls": [], "usage": {}, "model": self.model}
         candidate_content = response.candidates[0].content
         self.history.append(candidate_content)
         tool_calls = []
@@ -114,19 +120,26 @@ class VertexChatSession(GoogleChatSession):
 
 class GeminiChatSession(GoogleChatSession):
     def __init__(self):
-        if not settings.GEMINI_API_KEY:
+        key = settings.GEMINI_API_KEY.strip()
+        if not key:
             raise RuntimeError("Thiếu GEMINI_API_KEY. Vui lòng cấu hình khóa Gemini trên máy chủ.")
-        super().__init__(genai.Client(api_key=settings.GEMINI_API_KEY, vertexai=False), settings.GEMINI_MODEL)
+        options = types.HttpOptions(retry_options=types.HttpRetryOptions(attempts=1))
+        super().__init__(genai.Client(api_key=key, vertexai=False, http_options=options),
+                         settings.GEMINI_MODEL.strip())
 
     async def _complete(self, allow_tools: bool) -> Dict[str, Any]:
         try:
-            return await super()._complete(allow_tools)
-        except errors.ServerError as exc:
-            fallback = settings.GEMINI_FALLBACK_MODEL
+            return await asyncio.wait_for(super()._complete(allow_tools), GEMINI_REQUEST_TIMEOUT)
+        except (errors.APIError, httpx.TransportError, TimeoutError) as exc:
+            code = getattr(exc, 'code', None)
+            logger.warning("Gemini request failed: model=%s code=%s error=%s",
+                           self.model, code, type(exc).__name__)
+            fallback = settings.GEMINI_FALLBACK_MODEL.strip()
             # A model must receive its own history and thought signatures.
-            if (exc.code != 503 or not fallback or fallback == self.model
+            if ((code not in GEMINI_MODEL_UNAVAILABLE and not isinstance(exc, (TimeoutError, httpx.TransportError)))
+                    or not fallback or fallback.removeprefix('models/') == self.model.removeprefix('models/')
                     or any(content.role == "model" for content in self.history)):
                 raise
             logger.warning("Gemini model %s is unavailable; using %s for this chat.", self.model, fallback)
             self.model = fallback
-            return await super()._complete(allow_tools)
+            return await asyncio.wait_for(super()._complete(allow_tools), GEMINI_REQUEST_TIMEOUT)

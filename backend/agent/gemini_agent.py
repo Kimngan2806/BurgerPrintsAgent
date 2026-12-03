@@ -3,6 +3,7 @@ import json
 import logging
 import unicodedata
 from contextlib import nullcontext
+import httpx
 from starlette.concurrency import run_in_threadpool
 
 from core.config import settings
@@ -72,13 +73,34 @@ def is_waiting_placeholder(text: str) -> bool:
     )
 
 
+def provider_http_status(error: Exception) -> int | None:
+    for source in (error, error.__cause__):
+        response = getattr(source, 'response', None)
+        for value in (getattr(source, 'code', None), getattr(source, 'status', None),
+                      getattr(response, 'status_code', None)):
+            if isinstance(value, int) and 400 <= value <= 599:
+                return value
+    return None
+
+
 def normalize_error_message(error: Exception, provider: str) -> str:
-    cause = error.__cause__
-    response = getattr(error, 'response', None)
-    status = (getattr(error, 'code', None) or getattr(cause, 'status', None)
-              or getattr(response, 'status_code', None))
+    status = provider_http_status(error)
     name = {'gemini': 'Gemini', 'vertex': 'Vertex AI', 'openrouter': 'OpenRouter',
             'byteplus': 'BytePlus', 'vietcod': 'VietCod'}.get(provider, 'AI')
+    if provider == 'gemini' and not settings.GEMINI_API_KEY.strip():
+        return 'Máy chủ chưa cấu hình khóa Gemini. Tin nhắn của bạn đã được lưu.'
+    if status == 400 and provider in {'gemini', 'vertex'}:
+        payload = getattr(error, 'details', None)
+        details = payload.get('error', payload) if isinstance(payload, dict) else None
+        reasons = details.get('details') if isinstance(details, dict) else None
+        if isinstance(reasons, list) and any(
+            isinstance(item, dict) and item.get('reason') in ('API_KEY_INVALID', 'API_KEY_EXPIRED', 'API_KEY_REVOKED')
+            for item in reasons
+        ):
+            return f'Khóa {name} không hợp lệ hoặc đã hết hiệu lực. Tin nhắn của bạn đã được lưu.'
+        if getattr(error, 'status', None) == 'FAILED_PRECONDITION':
+            return f'{name} chưa cho phép gọi API với cấu hình dự án hiện tại (400). Tin nhắn của bạn đã được lưu.'
+        return f'{name} từ chối yêu cầu (400). Tin nhắn của bạn đã được lưu.'
     if status == 429:
         return f'{name} đang giới hạn lượt gọi. Nội dung chat đã được lưu để bạn tiếp tục sau.'
     if status in {401, 403}:
@@ -87,6 +109,12 @@ def normalize_error_message(error: Exception, provider: str) -> str:
         return f'{name} yêu cầu kiểm tra số dư hoặc hạn mức của API key.'
     if status == 404:
         return f'{name} chưa phục vụ model đang cấu hình. Kiểm tra lại tên model trên máy chủ.'
+    if status in {408, 504} or isinstance(error, (TimeoutError, httpx.TimeoutException)):
+        return f'{name} phản hồi quá chậm. Tin nhắn của bạn đã được lưu.'
+    if status is not None and status >= 500:
+        return f'{name} đang gián đoạn hoặc quá tải ({status}). Tin nhắn của bạn đã được lưu.'
+    if isinstance(error, httpx.TransportError) or isinstance(error.__cause__, httpx.TransportError):
+        return f'Máy chủ chưa kết nối được với {name}. Tin nhắn của bạn đã được lưu.'
     return f'Mình chưa nhận được câu trả lời từ {name}. Tin nhắn của bạn đã được lưu.'
 
 
@@ -312,7 +340,8 @@ async def process_chat_provider(session_id: str, message: str, sess_data: dict, 
         yield {"data": json.dumps({"text": text})}
         yield {"data": "[DONE]"}
     except Exception as e:
-        logger.warning("Chat provider %s failed: %s", provider, type(e).__name__)
+        logger.warning("Chat provider failed: provider=%s code=%s error=%s",
+                       provider, provider_http_status(e), type(e).__name__)
         if (fallback := recovered_reply(turn_results, language)) is not None:
             yield {"data": json.dumps({"text": fallback})}
             yield {"data": "[DONE]"}
@@ -336,8 +365,6 @@ async def process_chat_provider(session_id: str, message: str, sess_data: dict, 
             logger.warning("BytePlus fallback is configured but SEEDANCE_API_KEY is missing; skipping fallback.")
         if language == 'en':
             error = 'The AI service is temporarily unavailable. Your conversation has been saved.'
-        elif isinstance(e, TimeoutError):
-            error = 'Dịch vụ AI phản hồi quá chậm. Tin nhắn của bạn đã được lưu.'
         else:
             error = normalize_error_message(e, provider)
         yield {"data": json.dumps({"error": error})}

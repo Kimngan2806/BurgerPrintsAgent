@@ -17,7 +17,7 @@ class Settings(BaseSettings):
     # AI Models
     GEMINI_API_KEY: str = ""
     GEMINI_MODEL: str = "gemini-3.1-flash-lite"
-    GEMINI_FALLBACK_MODEL: str = "gemini-3.6-flash"
+    GEMINI_FALLBACK_MODEL: str = "gemini-3.5-flash-lite"
     OPENROUTER_API_KEY: str = ""
     OPENROUTER_MODEL: str = "cohere/north-mini-code:free"
     VIETCOD_API_KEY: str = ""
